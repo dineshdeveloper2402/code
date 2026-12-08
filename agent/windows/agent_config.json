@@ -1,0 +1,18 @@
+{
+    "agent_name": "UNKNOWN-X Windows Endpoint Agent",
+    "agent_version": "1.0.0",
+    "execution_mode": "foreground",
+    "automatic_start": false,
+    "owner_approval_required": true,
+    "telemetry_permissions": {
+        "system_information": false,
+        "process_information": false,
+        "network_information": false,
+        "windows_event_logs": false,
+        "usb_device_metadata": false,
+        "persistence_metadata": false,
+        "security_configuration": false,
+        "investigation_timeline": false,
+        "endpoint_evidence": false
+    }
+}

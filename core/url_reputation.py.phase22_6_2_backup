@@ -1,0 +1,518 @@
+import sys
+import os
+import json
+import hashlib
+import ipaddress
+import re
+import urllib.request
+import urllib.parse
+import urllib.error
+
+from pathlib import Path
+from datetime import datetime, timezone
+from urllib.parse import urlsplit, unquote
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+REPORT_DIR = BASE_DIR / "reports"
+
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+URLHAUS_API = "https://urlhaus-api.abuse.ch/v1/url/"
+
+
+SHORTENER_DOMAINS = {
+    "bit.ly", "tinyurl.com", "t.co", "is.gd",
+    "cutt.ly", "shorturl.at", "ow.ly", "buff.ly",
+    "rebrand.ly", "tiny.cc"
+}
+
+
+SUSPICIOUS_KEYWORDS = {
+    "login", "signin", "verify", "verification",
+    "password", "credential", "account", "banking",
+    "wallet", "security-alert", "confirm",
+    "update-payment", "suspended", "recover"
+}
+
+
+SUSPICIOUS_EXTENSIONS = {
+    ".exe", ".scr", ".bat", ".cmd", ".ps1",
+    ".vbs", ".js", ".hta", ".msi", ".dll"
+}
+
+
+def validate_url(raw_url):
+
+    raw_url = raw_url.strip()
+
+    if not raw_url:
+        raise ValueError("URL cannot be empty.")
+
+    if any(ord(c) < 32 or ord(c) == 127 for c in raw_url):
+        raise ValueError("URL contains control characters.")
+
+    if len(raw_url) > 8192:
+        raise ValueError("URL is too long.")
+
+    if not re.match(r"^https?://", raw_url, re.IGNORECASE):
+        raise ValueError("Only HTTP and HTTPS URLs are supported.")
+
+    try:
+        parsed = urlsplit(raw_url)
+
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise ValueError("Unsupported URL scheme.")
+
+        if not parsed.hostname:
+            raise ValueError("URL hostname is missing.")
+
+        _ = parsed.port
+
+    except ValueError as error:
+        raise ValueError(f"Invalid URL: {error}")
+
+    return parsed
+
+
+def analyze_hostname(hostname):
+
+    hostname = hostname.rstrip(".").lower()
+
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+
+        return {
+            "hostname": hostname,
+            "is_ip_address": True,
+            "ip_version": ip_obj.version,
+            "ip_is_global": ip_obj.is_global,
+            "ip_is_private": ip_obj.is_private
+        }
+
+    except ValueError:
+        pass
+
+    try:
+        ascii_hostname = hostname.encode("idna").decode("ascii")
+
+    except UnicodeError:
+        raise ValueError("Invalid hostname.")
+
+    if len(ascii_hostname) > 253:
+        raise ValueError("Hostname is too long.")
+
+    labels = ascii_hostname.split(".")
+
+    if len(labels) < 2:
+        raise ValueError("Hostname must contain a domain suffix.")
+
+    for label in labels:
+
+        if (
+            not label
+            or len(label) > 63
+            or label.startswith("-")
+            or label.endswith("-")
+            or not re.fullmatch(r"[a-z0-9-]+", label)
+        ):
+            raise ValueError("Invalid hostname format.")
+
+    return {
+        "hostname": ascii_hostname,
+        "is_ip_address": False,
+        "ip_version": None,
+        "ip_is_global": None,
+        "ip_is_private": None
+    }
+
+
+def detect_suspicious_patterns(parsed, hostname):
+
+    findings = []
+
+    decoded_url = unquote(
+        parsed.path + "?" + parsed.query
+    ).lower()
+
+    if "@" in parsed.netloc:
+
+        findings.append({
+            "indicator": "USERINFO_IN_URL",
+            "severity": "HIGH"
+        })
+
+    if hostname.startswith("xn--") or ".xn--" in hostname:
+
+        findings.append({
+            "indicator": "PUNYCODE_HOSTNAME",
+            "severity": "MEDIUM"
+        })
+
+    if hostname.count("-") >= 3:
+
+        findings.append({
+            "indicator": "MULTIPLE_HYPHENS",
+            "severity": "LOW"
+        })
+
+    if len(hostname) > 50:
+
+        findings.append({
+            "indicator": "LONG_HOSTNAME",
+            "severity": "LOW"
+        })
+
+    for keyword in SUSPICIOUS_KEYWORDS:
+
+        if keyword in decoded_url:
+
+            findings.append({
+                "indicator": "SUSPICIOUS_KEYWORD",
+                "severity": "MEDIUM",
+                "matched_keyword": keyword
+            })
+
+    for extension in SUSPICIOUS_EXTENSIONS:
+
+        if parsed.path.lower().endswith(extension):
+
+            findings.append({
+                "indicator": "EXECUTABLE_FILE_EXTENSION",
+                "severity": "HIGH",
+                "matched_extension": extension
+            })
+
+    if re.search(r"%[0-9a-fA-F]{2}", parsed.path):
+
+        findings.append({
+            "indicator": "URL_ENCODED_PATH",
+            "severity": "LOW"
+        })
+
+    if len(parsed.geturl()) > 200:
+
+        findings.append({
+            "indicator": "LONG_URL",
+            "severity": "LOW"
+        })
+
+    return findings
+
+
+def calculate_risk(findings, hostname_info, parsed, reputation):
+
+    points = {
+        "LOW": 5,
+        "MEDIUM": 15,
+        "HIGH": 25
+    }
+
+    score = sum(
+        points.get(item["severity"], 0)
+        for item in findings
+    )
+
+    if hostname_info["is_ip_address"]:
+        score += 15
+
+    if parsed.scheme.lower() == "http":
+        score += 10
+
+    if reputation.get("query_status") == "ok":
+        score += 50
+
+    score = min(score, 100)
+
+    if score >= 60:
+        level = "HIGH"
+    elif score >= 30:
+        level = "MEDIUM"
+    else:
+        level = "LOW"
+
+    return {
+        "score": score,
+        "risk_level": level,
+        "method": "HEURISTIC_WITH_URLHAUS_ENRICHMENT"
+    }
+
+
+def urlhaus_lookup(url):
+
+    auth_key = os.environ.get("URLHAUS_AUTH_KEY")
+
+    if not auth_key:
+
+        return {
+            "status": "SKIPPED",
+            "query_status": None,
+            "reason": "URLHAUS_AUTH_KEY is not configured."
+        }
+
+    post_data = urllib.parse.urlencode({
+        "url": url
+    }).encode("utf-8")
+
+    request = urllib.request.Request(
+        URLHAUS_API,
+        data=post_data,
+        headers={
+            "Auth-Key": auth_key,
+            "User-Agent": "UNKNOWN-X/1.0",
+            "Content-Type": "application/x-www-form-urlencoded"
+        },
+        method="POST"
+    )
+
+    try:
+
+        with urllib.request.urlopen(
+            request,
+            timeout=20
+        ) as response:
+
+            data = json.loads(
+                response.read().decode("utf-8")
+            )
+
+        query_status = data.get("query_status", "UNKNOWN")
+
+        if query_status == "no_results":
+
+            return {
+                "status": "COMPLETED",
+                "query_status": "no_results",
+                "verdict": "NOT_FOUND_IN_URLHAUS",
+                "details": None
+            }
+
+        if query_status == "ok":
+
+            return {
+                "status": "COMPLETED",
+                "query_status": "ok",
+                "verdict": "FOUND_IN_URLHAUS",
+                "details": {
+                    "url": data.get("url"),
+                    "url_status": data.get("url_status"),
+                    "host": data.get("host"),
+                    "date_added": data.get("date_added"),
+                    "threat": data.get("threat"),
+                    "tags": data.get("tags", []),
+                    "reporter": data.get("reporter"),
+                    "blacklists": data.get("blacklists"),
+                    "payloads": data.get("payloads", [])
+                }
+            }
+
+        return {
+            "status": "API_RESPONSE_ERROR",
+            "query_status": query_status,
+            "reason": "URLhaus returned an unexpected query status."
+        }
+
+    except urllib.error.HTTPError as error:
+
+        return {
+            "status": "HTTP_ERROR",
+            "http_status": error.code,
+            "reason": "URLhaus API returned an HTTP error."
+        }
+
+    except urllib.error.URLError:
+
+        return {
+            "status": "CONNECTION_ERROR",
+            "reason": "Unable to connect to URLhaus API."
+        }
+
+    except TimeoutError:
+
+        return {
+            "status": "TIMEOUT",
+            "reason": "URLhaus API request timed out."
+        }
+
+    except (json.JSONDecodeError, UnicodeDecodeError):
+
+        return {
+            "status": "INVALID_RESPONSE",
+            "reason": "URLhaus returned an invalid JSON response."
+        }
+
+    except Exception as error:
+
+        return {
+            "status": "ERROR",
+            "reason": str(error)
+        }
+
+
+def analyze_url(raw_url):
+
+    parsed = validate_url(raw_url)
+
+    hostname_info = analyze_hostname(parsed.hostname)
+
+    hostname = hostname_info["hostname"]
+
+    findings = detect_suspicious_patterns(
+        parsed,
+        hostname
+    )
+
+    is_shortener = hostname in SHORTENER_DOMAINS
+
+    if is_shortener:
+
+        findings.append({
+            "indicator": "URL_SHORTENER",
+            "severity": "MEDIUM"
+        })
+
+    print("\nContacting URLhaus reputation database...")
+
+    reputation = urlhaus_lookup(raw_url)
+
+    risk = calculate_risk(
+        findings,
+        hostname_info,
+        parsed,
+        reputation
+    )
+
+    return {
+
+        "platform": "UNKNOWN-X",
+
+        "analysis_type": "URL_REPUTATION_INTELLIGENCE",
+
+        "generated_at": datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+        "input_url": raw_url,
+
+        "url_information": {
+            "scheme": parsed.scheme.lower(),
+            "hostname": hostname,
+            "port": parsed.port,
+            "path": parsed.path,
+            "query_present": bool(parsed.query),
+            "fragment_present": bool(parsed.fragment),
+            "username_present": parsed.username is not None,
+            "password_present": parsed.password is not None,
+            "https_enabled": parsed.scheme.lower() == "https"
+        },
+
+        "hostname_information": hostname_info,
+
+        "shortener_detection": {
+            "is_known_shortener": is_shortener
+        },
+
+        "suspicious_indicators": findings,
+
+        "urlhaus_reputation": reputation,
+
+        "risk_assessment": risk,
+
+        "limitations": [
+            "URLhaus is not a complete list of all malicious URLs.",
+            "Not found does not mean the URL is safe.",
+            "Heuristic findings are not proof of malicious activity.",
+            "HTTPS does not guarantee website safety.",
+            "No target website was opened.",
+            "No redirects were followed.",
+            "No malware was downloaded or executed.",
+            "URL was sent to URLhaus for reputation lookup.",
+            "Risk score is heuristic, not a probability."
+        ]
+    }
+
+
+def save_report(report):
+
+    url_hash = hashlib.sha256(
+        report["input_url"].encode("utf-8")
+    ).hexdigest()[:16]
+
+    report_path = (
+        REPORT_DIR / f"{url_hash}_url_report.json"
+    )
+
+    checksum_path = (
+        REPORT_DIR / f"{url_hash}_url_report.json.sha256"
+    )
+
+    content = json.dumps(
+        report,
+        indent=4,
+        ensure_ascii=False
+    )
+
+    report_path.write_text(
+        content,
+        encoding="utf-8"
+    )
+
+    checksum = hashlib.sha256(
+        report_path.read_bytes()
+    ).hexdigest()
+
+    checksum_path.write_text(
+        checksum + "\n",
+        encoding="utf-8"
+    )
+
+    return report_path, checksum
+
+
+def main():
+
+    if len(sys.argv) != 2:
+
+        print(
+            "Usage: python core/url_reputation.py <URL>"
+        )
+
+        return 1
+
+    raw_url = sys.argv[1]
+
+    print("\nUNKNOWN-X URL REPUTATION INTELLIGENCE")
+    print("=" * 50)
+
+    try:
+
+        report = analyze_url(raw_url)
+
+        report_path, checksum = save_report(report)
+
+        print("\nURL ANALYSIS RESULTS")
+        print("=" * 50)
+
+        print(json.dumps(
+            report,
+            indent=4,
+            ensure_ascii=False
+        ))
+
+        print("\nReport:", report_path)
+        print("SHA-256:", checksum)
+
+        print("\nURL ANALYSIS COMPLETED")
+
+        return 0
+
+    except (ValueError, OSError) as error:
+
+        print("\nURL ANALYSIS FAILED")
+        print("Reason:", error)
+
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
